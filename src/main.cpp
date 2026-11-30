@@ -54,12 +54,25 @@ void circulo(sf::RenderWindow& janela, sf::Vector2f centro, float raio, sf::Colo
     janela.draw(desenho);
 }
 
+// Para onde o jogador esta olhando. A ordem casa com ORIENTACOES em carregarSprites.
+enum class Orientacao : std::size_t { Baixo, Esquerda, Direita, Cima };
+
+// Estado puramente visual do jogador (a Partida nao sabe para onde ele olha).
+struct AnimacaoJogador {
+    Orientacao orientacao = Orientacao::Baixo;
+    // Alterna a cada passo. Comeca em true para o primeiro passo mostrar o quadro "-l".
+    bool passoDireito = true;
+    // Instante (no relogio de animacao) do ultimo passo dado; antigo = personagem parado.
+    sf::Time ultimoPasso = sf::seconds(-10.f);
+};
+
 // Texturas dos sprites (pixel art 24x24, ampliadas para o tamanho da celula).
 // Se algum arquivo faltar, o elemento correspondente volta ao desenho com formas.
 struct Sprites {
     sf::Texture chao;
     sf::Texture chaoSombra;
-    sf::Texture bloco;
+    sf::Texture blocoIndestrutivel; // grey-tile.png
+    sf::Texture blocoDestrutivel;   // wall-tile.png
     std::array<sf::Texture, 3> bomba;
     // Melhorias (o escudo ainda nao tem sprite e continua com o desenho antigo).
     sf::Texture itemFogo;  // AumentoAlcance
@@ -74,11 +87,17 @@ struct Sprites {
     sf::Texture explosaoBaixo;    // ponta de baixo do braco vertical
     bool temChao = false;
     bool temChaoSombra = false;
-    bool temBloco = false;
+    bool temBlocoIndestrutivel = false;
+    bool temBlocoDestrutivel = false;
     bool temBomba = false;
     bool temItemFogo = false;
     bool temItemBomba = false;
+    // Jogador: [orientacao][quadro], com quadro 0 = parado (-0), 1 = "-l", 2 = "-r".
+    std::array<std::array<sf::Texture, 3>, 4> jogador;
+    sf::Texture jogadorMorto; // white-dead-0.png
     bool temExplosao = false; // so vale se as 7 partes foram carregadas
+    bool temJogador = false;  // so vale se os 12 quadros de movimento foram carregados
+    bool temJogadorMorto = false;
 };
 
 bool carregarTextura(sf::Texture& textura, const std::string& caminho) {
@@ -90,11 +109,29 @@ bool carregarTextura(sf::Texture& textura, const std::string& caminho) {
     return true;
 }
 
+// Os sprites do jogador trazem o fundo verde (#107830) gravado na propria imagem.
+// Esta funcao torna essa cor transparente para o chao aparecer atras do personagem.
+bool carregarTexturaSemFundo(sf::Texture& textura, const std::string& caminho, sf::Color fundo) {
+    sf::Image imagem;
+    if (!imagem.loadFromFile(caminho)) {
+        std::cerr << "Aviso: sprite nao encontrado em: " << caminho << std::endl;
+        return false;
+    }
+    imagem.createMaskFromColor(fundo);
+    if (!textura.loadFromImage(imagem)) {
+        std::cerr << "Aviso: nao foi possivel criar a textura de: " << caminho << std::endl;
+        return false;
+    }
+    textura.setSmooth(false);
+    return true;
+}
+
 Sprites carregarSprites(const std::string& pasta) {
     Sprites s;
     s.temChao = carregarTextura(s.chao, pasta + "/green-sheet.png");
     s.temChaoSombra = carregarTextura(s.chaoSombra, pasta + "/green-tile-with-shadow.png");
-    s.temBloco = carregarTextura(s.bloco, pasta + "/grey-tile.png");
+    s.temBlocoIndestrutivel = carregarTextura(s.blocoIndestrutivel, pasta + "/grey-tile.png");
+    s.temBlocoDestrutivel = carregarTextura(s.blocoDestrutivel, pasta + "/wall-tile.png");
     s.temBomba = true;
     for (std::size_t i = 0; i < s.bomba.size(); ++i) {
         if (!carregarTextura(s.bomba[i], pasta + "/set-bomb-" + std::to_string(i) + ".png")) {
@@ -118,6 +155,21 @@ Sprites carregarSprites(const std::string& pasta) {
         carregarTextura(s.explosaoBaixo, pasta + "/bomb-explode-vrt-d.png"),
     };
     s.temExplosao = std::all_of(std::begin(partes), std::end(partes), [](bool ok) { return ok; });
+
+    // Jogador: white-<down|left|right|up>-<0|l|r>.png e white-dead-0.png.
+    const sf::Color fundoJogador{0x10, 0x78, 0x30};
+    static constexpr std::array<const char*, 4> ORIENTACOES{"down", "left", "right", "up"};
+    static constexpr std::array<const char*, 3> QUADROS{"0", "l", "r"};
+    s.temJogador = true;
+    for (std::size_t o = 0; o < ORIENTACOES.size(); ++o) {
+        for (std::size_t q = 0; q < QUADROS.size(); ++q) {
+            const std::string arquivo = pasta + "/white-" + ORIENTACOES[o] + "-" + QUADROS[q] + ".png";
+            if (!carregarTexturaSemFundo(s.jogador[o][q], arquivo, fundoJogador)) {
+                s.temJogador = false;
+            }
+        }
+    }
+    s.temJogadorMorto = carregarTexturaSemFundo(s.jogadorMorto, pasta + "/white-dead-0.png", fundoJogador);
     return s;
 }
 
@@ -128,6 +180,23 @@ void sprite(sf::RenderWindow& janela, const sf::Texture& textura, sf::Vector2f p
     desenho.setPosition(posicao);
     desenho.setScale({lado / tamanho.x, lado / tamanho.y});
     janela.draw(desenho);
+}
+
+Orientacao orientacaoDoDeslocamento(Posicao deslocamento) {
+    if (deslocamento.linha < 0) return Orientacao::Cima;
+    if (deslocamento.linha > 0) return Orientacao::Baixo;
+    return deslocamento.coluna < 0 ? Orientacao::Esquerda : Orientacao::Direita;
+}
+
+// Escolhe o quadro do jogador: logo apos um passo alterna entre "-l" e "-r"
+// (pernas esquerda/direita); sem passos recentes, mostra o quadro parado "-0".
+// A janela de 200 ms e maior que o intervalo de 140 ms entre passos com a tecla
+// segurada, entao a caminhada fica continua e o personagem so "para" ao soltar.
+const sf::Texture& spriteJogador(const Sprites& sprites, const AnimacaoJogador& animacao, sf::Time agora) {
+    const sf::Time duracaoPasso = sf::milliseconds(200);
+    const bool andando = agora - animacao.ultimoPasso < duracaoPasso;
+    const std::size_t quadro = !andando ? 0 : (animacao.passoDireito ? 2 : 1);
+    return sprites.jogador[static_cast<std::size_t>(animacao.orientacao)][quadro];
 }
 
 std::optional<Posicao> direcao(Tecla tecla) {
@@ -166,7 +235,8 @@ void desenharInstrucoes(sf::RenderWindow& janela, const sf::Font& fonte) {
 }
 
 void desenharPartida(sf::RenderWindow& janela, const sf::Font& fonte, const Partida& partida,
-                     const Sprites& sprites, sf::Time tempoAnimacao) {
+                     const Sprites& sprites, sf::Time tempoAnimacao,
+                     const AnimacaoJogador& animacaoJogador) {
     const auto& mapa = partida.obterMapa();
     const auto& jogador = partida.obterJogador();
     const auto inimigosVivos = std::count_if(partida.obterInimigos().begin(), partida.obterInimigos().end(),
@@ -205,8 +275,10 @@ void desenharPartida(sf::RenderWindow& janela, const sf::Font& fonte, const Part
             }
             if (const auto* bloco = mapa.obterBloco(p)) {
                 const bool parede = bloco->obterTipo() == TipoBloco::Indestrutivel;
-                if (!parede && sprites.temBloco) {
-                    sprite(janela, sprites.bloco, pos, lado);
+                if (parede && sprites.temBlocoIndestrutivel) {
+                    sprite(janela, sprites.blocoIndestrutivel, pos, lado);
+                } else if (!parede && sprites.temBlocoDestrutivel) {
+                    sprite(janela, sprites.blocoDestrutivel, pos, lado);
                 } else {
                     retangulo(janela, pos + sf::Vector2f{2.f, 2.f}, {lado - 5.f, lado - 5.f},
                               parede ? sf::Color(93, 111, 132) : sf::Color(167, 108, 63));
@@ -313,7 +385,21 @@ void desenharPartida(sf::RenderWindow& janela, const sf::Font& fonte, const Part
     for (const auto& inimigo : partida.obterInimigos()) {
         if (inimigo.ativo()) personagem(inimigo.obterPosicao(), sf::Color(240, 95, 110), false);
     }
-    if (jogador.ativo()) personagem(jogador.obterPosicao(), VERDE, jogador.temEscudo());
+    if (jogador.ativo()) {
+        if (sprites.temJogador) {
+            // Escudo: bolha translucida atras do sprite.
+            if (jogador.temEscudo()) {
+                circulo(janela, centro(jogador.obterPosicao()), lado * 0.43f, sf::Color(80, 195, 255, 170));
+            }
+            sprite(janela, spriteJogador(sprites, animacaoJogador, tempoAnimacao),
+                   canto(jogador.obterPosicao()), lado);
+        } else {
+            personagem(jogador.obterPosicao(), VERDE, jogador.temEscudo());
+        }
+    } else if (sprites.temJogadorMorto) {
+        // Jogador atingido: o sprite de morte fica na celula onde ele caiu.
+        sprite(janela, sprites.jogadorMorto, canto(jogador.obterPosicao()), lado);
+    }
     texto(janela, fonte, "WASD / setas: mover    Espaco: bomba    R: reiniciar    Esc: menu", 16, {145.f, 548.f});
     texto(janela, fonte, "Itens: A = alcance   B = bomba extra   E = escudo", 15, {230.f, 574.f}, SUAVE);
 }
@@ -374,6 +460,7 @@ int executar(int argc, char* argv[]) {
     sf::Time esperaMovimento = sf::Time::Zero;
     std::vector<Tecla> teclasMovimento;
     std::vector<Tecla> comandos;
+    AnimacaoJogador animacao;
     const auto limparEntrada = [&] {
         teclasMovimento.clear();
         comandos.clear();
@@ -383,8 +470,19 @@ int executar(int argc, char* argv[]) {
         if (novoJogo) partida.iniciarFase();
         else partida.reiniciarFase();
         audio.parar();
+        audio.iniciarMusica();
         tela = Tela::Jogo;
         limparEntrada();
+        animacao = AnimacaoJogador{}; // volta a olhar para baixo, parado
+    };
+    // Move o jogador e atualiza a animacao: a orientacao muda mesmo se o passo for
+    // bloqueado; a perna so alterna quando ele realmente anda.
+    const auto mover = [&](Posicao deslocamento) {
+        animacao.orientacao = orientacaoDoDeslocamento(deslocamento);
+        if (partida.moverJogador(deslocamento)) {
+            animacao.passoDireito = !animacao.passoDireito;
+            animacao.ultimoPasso = relogioAnimacao.getElapsedTime();
+        }
     };
 
     while (janela.isOpen()) {
@@ -428,6 +526,7 @@ int executar(int argc, char* argv[]) {
             } else if (codigo == Tecla::Escape) {
                 partida.encerrarFase();
                 audio.parar();
+                audio.pararMusica();
                 tela = Tela::Menu;
                 limparEntrada();
                 mudouContexto = true;
@@ -458,7 +557,7 @@ int executar(int argc, char* argv[]) {
                 if (comando == Tecla::Space) {
                     partida.colocarBomba();
                 } else if (auto passo = direcao(comando)) {
-                    partida.moverJogador(*passo);
+                    mover(*passo);
                     esperaMovimento = sf::milliseconds(140);
                     moveuPorEvento = true;
                 }
@@ -466,7 +565,7 @@ int executar(int argc, char* argv[]) {
             if (partida.obterEstado() == EstadoPartida::EmAndamento) {
                 if (!moveuPorEvento) esperaMovimento -= dt;
                 if (!teclasMovimento.empty() && esperaMovimento <= sf::Time::Zero) {
-                    partida.moverJogador(*direcao(teclasMovimento.back()));
+                    mover(*direcao(teclasMovimento.back()));
                     // No maximo um passo por quadro; atrasos nao provocam saltos.
                     esperaMovimento = sf::milliseconds(140);
                 }
@@ -476,6 +575,7 @@ int executar(int argc, char* argv[]) {
             if (partida.obterEstado() == EstadoPartida::Vitoria && partida.avancarFase()) {
                 audio.parar();
                 limparEntrada();
+                animacao = AnimacaoJogador{}; // novo mapa: recomeca olhando para baixo
                 relogio.restart();
             }
             // Eventos registram cada ocorrencia, inclusive explosoes que nasceram
@@ -487,7 +587,7 @@ int executar(int argc, char* argv[]) {
         if (tela == Tela::Menu) desenharMenu(janela, fonte, menu, fundo);
         else if (tela == Tela::Instrucoes) desenharInstrucoes(janela, fonte);
         else {
-            desenharPartida(janela, fonte, partida, sprites, relogioAnimacao.getElapsedTime());
+            desenharPartida(janela, fonte, partida, sprites, relogioAnimacao.getElapsedTime(), animacao);
             if (partida.obterEstado() == EstadoPartida::Vitoria) {
                 desenharAviso(janela, fonte, "VOCE VENCEU!",
                               "4 fases concluidas! Enter ou R para novo jogo.", VERDE);

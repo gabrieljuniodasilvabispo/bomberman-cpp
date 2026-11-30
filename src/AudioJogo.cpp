@@ -22,6 +22,27 @@ AudioJogo::AudioJogo(const std::string& pastaSons) {
             std::cerr << "Aviso: efeito de som indisponivel: " << caminho.string() << '\n';
         }
     }
+
+    // A musica e grande, entao usa sf::Music (le o arquivo aos poucos) em vez de SoundBuffer.
+    const auto caminhoMusica = std::filesystem::path(pastaSons) / "theme_music.wav";
+    musicaCarregada_ = musica_.openFromFile(caminhoMusica);
+    if (musicaCarregada_) {
+        musica_.setLooping(true);
+        musica_.setVolume(30.f);
+    } else {
+        std::cerr << "Aviso: musica tema indisponivel: " << caminhoMusica.string() << '\n';
+    }
+}
+
+void AudioJogo::iniciarMusica() {
+    // Se ja esta tocando (ex.: reiniciar a fase ou avancar de mapa), nao recomeca.
+    if (musicaCarregada_ && musica_.getStatus() != sf::SoundSource::Status::Playing) {
+        musica_.play();
+    }
+}
+
+void AudioJogo::pararMusica() {
+    if (musicaCarregada_) musica_.stop();
 }
 
 const sf::SoundBuffer* AudioJogo::obterBuffer(Som som) const {
@@ -94,6 +115,7 @@ void AudioJogo::pausar() {
         if (canal) canal->pause();
     }
     if (passo_) passo_->pause();
+    if (musicaCarregada_ && musica_.getStatus() == sf::SoundSource::Status::Playing) musica_.pause();
     reproduzir(pausa_, Som::Pausa, 45.f);
 }
 
@@ -105,6 +127,7 @@ void AudioJogo::retomar() {
         if (canal && canal->getStatus() == sf::SoundSource::Status::Paused) canal->play();
     }
     if (passo_ && passo_->getStatus() == sf::SoundSource::Status::Paused) passo_->play();
+    if (musicaCarregada_ && musica_.getStatus() == sf::SoundSource::Status::Paused) musica_.play();
 }
 
 void AudioJogo::parar() {

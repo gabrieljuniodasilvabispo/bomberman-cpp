@@ -2,6 +2,7 @@
 #define BOMBERMAN_AUDIO_JOGO_HPP
 
 #include "Partida.hpp"
+#include <SFML/Audio/Music.hpp>
 #include <SFML/Audio/Sound.hpp>
 #include <SFML/Audio/SoundBuffer.hpp>
 #include <array>
@@ -32,6 +33,10 @@ public:
     void retomar();
     /** @brief Interrompe todos os efeitos ao reiniciar ou voltar ao menu. */
     void parar();
+    /** @brief Inicia a musica tema em loop; nao faz nada se ja estiver tocando. */
+    void iniciarMusica();
+    /** @brief Para a musica tema (ex.: ao voltar ao menu). */
+    void pararMusica();
 
 private:
     enum class Som : std::size_t {
@@ -46,6 +51,9 @@ private:
     std::array<std::unique_ptr<sf::Sound>, MAXIMO_EFEITOS> efeitos_;
     std::unique_ptr<sf::Sound> passo_;
     std::unique_ptr<sf::Sound> pausa_;
+    // Musica em streaming (arquivo grande): nao usa SoundBuffer.
+    sf::Music musica_;
+    bool musicaCarregada_ = false;
     std::size_t proximoCanal_ = 0;
     bool pausado_ = false;
     bool derrotaAlternativa_ = false;
