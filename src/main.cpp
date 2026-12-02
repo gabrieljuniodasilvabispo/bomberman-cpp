@@ -8,6 +8,9 @@
 #include "Partida.hpp"
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -54,7 +57,7 @@ void circulo(sf::RenderWindow& janela, sf::Vector2f centro, float raio, sf::Colo
     janela.draw(desenho);
 }
 
-// Para onde o jogador esta olhando. A ordem casa com ORIENTACOES em carregarSprites.
+// Para onde um personagem esta olhando. A ordem casa com NOMES_ORIENTACAO.
 enum class Orientacao : std::size_t { Baixo, Esquerda, Direita, Cima };
 
 // Estado puramente visual do jogador (a Partida nao sabe para onde ele olha).
@@ -64,6 +67,33 @@ struct AnimacaoJogador {
     bool passoDireito = true;
     // Instante (no relogio de animacao) do ultimo passo dado; antigo = personagem parado.
     sf::Time ultimoPasso = sf::seconds(-10.f);
+};
+
+// Nomes usados nos arquivos de sprite, na mesma ordem de Orientacao e dos quadros.
+constexpr std::array<const char*, 4> NOMES_ORIENTACAO{"down", "left", "right", "up"};
+constexpr std::array<const char*, 3> NOMES_QUADRO{"0", "l", "r"};
+
+// Os sprites trazem o fundo verde (#107830) gravado na imagem; pixels a ate esta
+// distancia (por canal) dessa cor tambem viram transparentes, porque o sprite de
+// morte do inimigo tem pixels quase-verdes na borda.
+constexpr int TOLERANCIA_FUNDO = 30;
+
+// Todos os inimigos usam o mesmo desenho; cada variante gira o matiz (em graus) para
+// diferencia-los. O inimigo de indice i usa a variante i % VARIANTES_INIMIGO.
+constexpr std::size_t VARIANTES_INIMIGO = 3;
+constexpr std::array<float, VARIANTES_INIMIGO> MATIZ_INIMIGO{0.f, 120.f, 240.f};
+
+// Tempo que o sprite de morte do inimigo permanece na tela.
+const sf::Time DURACAO_CORPO_INIMIGO = sf::seconds(1.f);
+
+// Estado puramente visual de um inimigo. A orientacao e os passos sao deduzidos
+// comparando a posicao do quadro atual com a anterior (Inimigo nao expoe a direcao).
+struct AnimacaoInimigo {
+    Orientacao orientacao = Orientacao::Baixo;
+    Posicao ultimaPosicao{0, 0};
+    bool vivo = true;
+    sf::Time ultimoPasso = sf::seconds(-10.f); // antigo = parado
+    sf::Time instanteMorte = sf::seconds(-10.f);
 };
 
 // Texturas dos sprites (pixel art 24x24, ampliadas para o tamanho da celula).
@@ -95,9 +125,14 @@ struct Sprites {
     // Jogador: [orientacao][quadro], com quadro 0 = parado (-0), 1 = "-l", 2 = "-r".
     std::array<std::array<sf::Texture, 3>, 4> jogador;
     sf::Texture jogadorMorto; // white-dead-0.png
+    // Inimigos: [variante de cor][orientacao][quadro], quadros como no jogador.
+    std::array<std::array<std::array<sf::Texture, 3>, 4>, VARIANTES_INIMIGO> inimigo;
+    sf::Texture inimigoMorto; // ennemy-dead.png (igual para todas as variantes)
     bool temExplosao = false; // so vale se as 7 partes foram carregadas
     bool temJogador = false;  // so vale se os 12 quadros de movimento foram carregados
     bool temJogadorMorto = false;
+    bool temInimigo = false;  // so vale se os 12 quadros (e as variantes) foram criados
+    bool temInimigoMorto = false;
 };
 
 bool carregarTextura(sf::Texture& textura, const std::string& caminho) {
@@ -109,21 +144,114 @@ bool carregarTextura(sf::Texture& textura, const std::string& caminho) {
     return true;
 }
 
-// Os sprites do jogador trazem o fundo verde (#107830) gravado na propria imagem.
-// Esta funcao torna essa cor transparente para o chao aparecer atras do personagem.
-bool carregarTexturaSemFundo(sf::Texture& textura, const std::string& caminho, sf::Color fundo) {
-    sf::Image imagem;
+// Torna transparentes os pixels cuja cor esta a ate "tolerancia" (por canal) de "fundo".
+void removerFundo(sf::Image& imagem, sf::Color fundo, int tolerancia) {
+    const sf::Vector2u tamanho = imagem.getSize();
+    for (unsigned y = 0; y < tamanho.y; ++y) {
+        for (unsigned x = 0; x < tamanho.x; ++x) {
+            const sf::Color cor = imagem.getPixel({x, y});
+            if (std::abs(cor.r - fundo.r) <= tolerancia && std::abs(cor.g - fundo.g) <= tolerancia
+                && std::abs(cor.b - fundo.b) <= tolerancia) {
+                imagem.setPixel({x, y}, sf::Color(cor.r, cor.g, cor.b, 0));
+            }
+        }
+    }
+}
+
+// Le a imagem do disco ja sem o fundo verde, para o chao aparecer atras do personagem.
+bool carregarImagemSemFundo(sf::Image& imagem, const std::string& caminho, sf::Color fundo) {
     if (!imagem.loadFromFile(caminho)) {
         std::cerr << "Aviso: sprite nao encontrado em: " << caminho << std::endl;
         return false;
     }
-    imagem.createMaskFromColor(fundo);
+    removerFundo(imagem, fundo, TOLERANCIA_FUNDO);
+    return true;
+}
+
+bool criarTextura(sf::Texture& textura, const sf::Image& imagem, const std::string& origem) {
     if (!textura.loadFromImage(imagem)) {
-        std::cerr << "Aviso: nao foi possivel criar a textura de: " << caminho << std::endl;
+        std::cerr << "Aviso: nao foi possivel criar a textura de: " << origem << std::endl;
         return false;
     }
     textura.setSmooth(false);
     return true;
+}
+
+bool carregarTexturaSemFundo(sf::Texture& textura, const std::string& caminho, sf::Color fundo) {
+    sf::Image imagem;
+    return carregarImagemSemFundo(imagem, caminho, fundo) && criarTextura(textura, imagem, caminho);
+}
+
+// Gira o matiz (HSV) dos pixels visiveis em "graus" (0 a 360). Branco, cinza e preto
+// nao tem matiz e continuam iguais; so as cores mudam.
+void girarMatiz(sf::Image& imagem, float graus) {
+    if (graus == 0.f) return;
+    const sf::Vector2u tamanho = imagem.getSize();
+    for (unsigned y = 0; y < tamanho.y; ++y) {
+        for (unsigned x = 0; x < tamanho.x; ++x) {
+            const sf::Color cor = imagem.getPixel({x, y});
+            if (cor.a == 0) continue;
+            const float r = cor.r / 255.f;
+            const float g = cor.g / 255.f;
+            const float b = cor.b / 255.f;
+            const float maximo = std::max({r, g, b});
+            const float croma = maximo - std::min({r, g, b});
+            if (croma <= 0.f) continue; // tons de cinza
+
+            // RGB -> matiz em [0, 6) (cada unidade vale 60 graus), ja somando a rotacao.
+            float matiz;
+            if (maximo == r) matiz = std::fmod((g - b) / croma, 6.f);
+            else if (maximo == g) matiz = (b - r) / croma + 2.f;
+            else matiz = (r - g) / croma + 4.f;
+            matiz = std::fmod(matiz * 60.f + graus + 360.f, 360.f) / 60.f;
+
+            // Matiz -> RGB, mantendo a saturacao e o brilho originais.
+            const float meio = croma * (1.f - std::fabs(std::fmod(matiz, 2.f) - 1.f));
+            float r1 = 0.f, g1 = 0.f, b1 = 0.f;
+            switch (static_cast<int>(matiz)) {
+            case 0: r1 = croma; g1 = meio; break;
+            case 1: r1 = meio; g1 = croma; break;
+            case 2: g1 = croma; b1 = meio; break;
+            case 3: g1 = meio; b1 = croma; break;
+            case 4: r1 = meio; b1 = croma; break;
+            default: r1 = croma; b1 = meio; break;
+            }
+            const float base = maximo - croma;
+            const auto canal = [base](float v) {
+                return static_cast<std::uint8_t>(std::lround((v + base) * 255.f));
+            };
+            imagem.setPixel({x, y}, sf::Color(canal(r1), canal(g1), canal(b1), cor.a));
+        }
+    }
+}
+
+// Inimigos: ennemy-<down|left|right|up>-<0|l|r>.png e ennemy-dead.png. Cada arquivo e
+// lido uma vez e as variantes de cor sao geradas na memoria a partir da mesma imagem.
+void carregarSpritesInimigo(Sprites& s, const std::string& pasta, sf::Color fundo) {
+    std::array<std::array<sf::Image, 3>, 4> imagens;
+    bool completo = true;
+    for (std::size_t o = 0; o < NOMES_ORIENTACAO.size(); ++o) {
+        for (std::size_t q = 0; q < NOMES_QUADRO.size(); ++q) {
+            const std::string arquivo = pasta + "/ennemy-" + NOMES_ORIENTACAO[o] + "-" + NOMES_QUADRO[q] + ".png";
+            if (!carregarImagemSemFundo(imagens[o][q], arquivo, fundo)) completo = false;
+        }
+    }
+    if (completo) {
+        s.temInimigo = true;
+        for (std::size_t v = 0; v < VARIANTES_INIMIGO; ++v) {
+            for (std::size_t o = 0; o < NOMES_ORIENTACAO.size(); ++o) {
+                for (std::size_t q = 0; q < NOMES_QUADRO.size(); ++q) {
+                    sf::Image variante = imagens[o][q];
+                    girarMatiz(variante, MATIZ_INIMIGO[v]);
+                    if (!criarTextura(s.inimigo[v][o][q], variante, "variante de cor do inimigo")) {
+                        s.temInimigo = false;
+                    }
+                }
+            }
+        }
+    }
+    // O sprite de morte tem paleta propria; fica sem rotacao de matiz.
+    s.temInimigoMorto = carregarTexturaSemFundo(s.inimigoMorto, pasta + "/ennemy-dead.png", fundo);
 }
 
 Sprites carregarSprites(const std::string& pasta) {
@@ -157,19 +285,19 @@ Sprites carregarSprites(const std::string& pasta) {
     s.temExplosao = std::all_of(std::begin(partes), std::end(partes), [](bool ok) { return ok; });
 
     // Jogador: white-<down|left|right|up>-<0|l|r>.png e white-dead-0.png.
-    const sf::Color fundoJogador{0x10, 0x78, 0x30};
-    static constexpr std::array<const char*, 4> ORIENTACOES{"down", "left", "right", "up"};
-    static constexpr std::array<const char*, 3> QUADROS{"0", "l", "r"};
+    const sf::Color fundoSprites{0x10, 0x78, 0x30};
     s.temJogador = true;
-    for (std::size_t o = 0; o < ORIENTACOES.size(); ++o) {
-        for (std::size_t q = 0; q < QUADROS.size(); ++q) {
-            const std::string arquivo = pasta + "/white-" + ORIENTACOES[o] + "-" + QUADROS[q] + ".png";
-            if (!carregarTexturaSemFundo(s.jogador[o][q], arquivo, fundoJogador)) {
+    for (std::size_t o = 0; o < NOMES_ORIENTACAO.size(); ++o) {
+        for (std::size_t q = 0; q < NOMES_QUADRO.size(); ++q) {
+            const std::string arquivo = pasta + "/white-" + NOMES_ORIENTACAO[o] + "-" + NOMES_QUADRO[q] + ".png";
+            if (!carregarTexturaSemFundo(s.jogador[o][q], arquivo, fundoSprites)) {
                 s.temJogador = false;
             }
         }
     }
-    s.temJogadorMorto = carregarTexturaSemFundo(s.jogadorMorto, pasta + "/white-dead-0.png", fundoJogador);
+    s.temJogadorMorto = carregarTexturaSemFundo(s.jogadorMorto, pasta + "/white-dead-0.png", fundoSprites);
+
+    carregarSpritesInimigo(s, pasta, fundoSprites);
     return s;
 }
 
@@ -197,6 +325,54 @@ const sf::Texture& spriteJogador(const Sprites& sprites, const AnimacaoJogador& 
     const bool andando = agora - animacao.ultimoPasso < duracaoPasso;
     const std::size_t quadro = !andando ? 0 : (animacao.passoDireito ? 2 : 1);
     return sprites.jogador[static_cast<std::size_t>(animacao.orientacao)][quadro];
+}
+
+// Quadro do inimigo: enquanto anda, alterna as pernas "-l"/"-r"; parado, mostra "-0".
+// Ele da um passo a cada 500 ms, entao 600 ms sem passo significa que parou de verdade
+// (cercado). A troca de pernas e por tempo (a cada 200 ms) para a caminhada nao ficar
+// congelada num quadro entre dois passos; "indice" desencontra o ritmo dos inimigos.
+const sf::Texture& spriteInimigo(const Sprites& sprites, const AnimacaoInimigo& animacao,
+                                 std::size_t indice, sf::Time agora) {
+    const bool andando = agora - animacao.ultimoPasso < sf::milliseconds(600);
+    std::size_t quadro = 0;
+    if (andando) {
+        const auto tempo = static_cast<std::size_t>(agora.asMilliseconds() / 200);
+        quadro = 1 + (tempo + indice) % 2;
+    }
+    return sprites.inimigo[indice % VARIANTES_INIMIGO][static_cast<std::size_t>(animacao.orientacao)][quadro];
+}
+
+// Compara cada inimigo com o quadro anterior: se mudou de celula, deduz a orientacao
+// do deslocamento e registra o passo; se deixou de estar ativo, registra o instante da
+// morte. Deve rodar uma vez por quadro, depois de atualizar a partida.
+void atualizarAnimacaoInimigos(std::vector<AnimacaoInimigo>& animacoes, const Partida& partida, sf::Time agora) {
+    const auto& inimigos = partida.obterInimigos();
+    if (animacoes.size() != inimigos.size()) {
+        // Fase nova (ou primeiro quadro): parte do estado atual, sem inventar passos.
+        animacoes.assign(inimigos.size(), AnimacaoInimigo{});
+        for (std::size_t i = 0; i < inimigos.size(); ++i) {
+            animacoes[i].ultimaPosicao = inimigos[i].obterPosicao();
+            animacoes[i].vivo = inimigos[i].ativo();
+        }
+        return;
+    }
+    for (std::size_t i = 0; i < inimigos.size(); ++i) {
+        auto& animacao = animacoes[i];
+        if (animacao.vivo && !inimigos[i].ativo()) {
+            animacao.vivo = false;
+            animacao.instanteMorte = agora;
+        }
+        const Posicao posicao = inimigos[i].obterPosicao();
+        const int dLinha = posicao.linha - animacao.ultimaPosicao.linha;
+        const int dColuna = posicao.coluna - animacao.ultimaPosicao.coluna;
+        if (dLinha != 0 || dColuna != 0) {
+            // Se um quadro longo juntou varios passos, vale o eixo de maior deslocamento.
+            animacao.orientacao = orientacaoDoDeslocamento(
+                std::abs(dLinha) >= std::abs(dColuna) ? Posicao{dLinha, 0} : Posicao{0, dColuna});
+            animacao.ultimoPasso = agora;
+            animacao.ultimaPosicao = posicao;
+        }
+    }
 }
 
 std::optional<Posicao> direcao(Tecla tecla) {
@@ -236,7 +412,8 @@ void desenharInstrucoes(sf::RenderWindow& janela, const sf::Font& fonte) {
 
 void desenharPartida(sf::RenderWindow& janela, const sf::Font& fonte, const Partida& partida,
                      const Sprites& sprites, sf::Time tempoAnimacao,
-                     const AnimacaoJogador& animacaoJogador) {
+                     const AnimacaoJogador& animacaoJogador,
+                     const std::vector<AnimacaoInimigo>& animacoesInimigos) {
     const auto& mapa = partida.obterMapa();
     const auto& jogador = partida.obterJogador();
     const auto inimigosVivos = std::count_if(partida.obterInimigos().begin(), partida.obterInimigos().end(),
@@ -382,8 +559,22 @@ void desenharPartida(sf::RenderWindow& janela, const sf::Font& fonte, const Part
         circulo(janela, c + sf::Vector2f{-6.f, -3.f}, 3.f, FUNDO);
         circulo(janela, c + sf::Vector2f{6.f, -3.f}, 3.f, FUNDO);
     };
-    for (const auto& inimigo : partida.obterInimigos()) {
-        if (inimigo.ativo()) personagem(inimigo.obterPosicao(), sf::Color(240, 95, 110), false);
+    const auto& inimigos = partida.obterInimigos();
+    for (std::size_t i = 0; i < inimigos.size(); ++i) {
+        const auto& inimigo = inimigos[i];
+        const AnimacaoInimigo* animacao = i < animacoesInimigos.size() ? &animacoesInimigos[i] : nullptr;
+        if (inimigo.ativo()) {
+            if (sprites.temInimigo && animacao) {
+                sprite(janela, spriteInimigo(sprites, *animacao, i, tempoAnimacao),
+                       canto(inimigo.obterPosicao()), lado);
+            } else {
+                personagem(inimigo.obterPosicao(), sf::Color(240, 95, 110), false);
+            }
+        } else if (sprites.temInimigoMorto && animacao
+                   && tempoAnimacao - animacao->instanteMorte < DURACAO_CORPO_INIMIGO) {
+            // Inimigo atingido: o sprite de morte fica um instante e depois some.
+            sprite(janela, sprites.inimigoMorto, canto(inimigo.obterPosicao()), lado);
+        }
     }
     if (jogador.ativo()) {
         if (sprites.temJogador) {
@@ -461,6 +652,7 @@ int executar(int argc, char* argv[]) {
     std::vector<Tecla> teclasMovimento;
     std::vector<Tecla> comandos;
     AnimacaoJogador animacao;
+    std::vector<AnimacaoInimigo> animacoesInimigos; // um por inimigo da fase; vazio = reiniciar
     const auto limparEntrada = [&] {
         teclasMovimento.clear();
         comandos.clear();
@@ -474,6 +666,7 @@ int executar(int argc, char* argv[]) {
         tela = Tela::Jogo;
         limparEntrada();
         animacao = AnimacaoJogador{}; // volta a olhar para baixo, parado
+        animacoesInimigos.clear();    // recriadas a partir da fase recem-carregada
     };
     // Move o jogador e atualiza a animacao: a orientacao muda mesmo se o passo for
     // bloqueado; a perna so alterna quando ele realmente anda.
@@ -576,6 +769,7 @@ int executar(int argc, char* argv[]) {
                 audio.parar();
                 limparEntrada();
                 animacao = AnimacaoJogador{}; // novo mapa: recomeca olhando para baixo
+                animacoesInimigos.clear();
                 relogio.restart();
             }
             // Eventos registram cada ocorrencia, inclusive explosoes que nasceram
@@ -583,11 +777,16 @@ int executar(int argc, char* argv[]) {
             for (auto evento : partida.consumirEventos()) audio.tocar(evento);
         }
 
+        if (tela == Tela::Jogo) {
+            atualizarAnimacaoInimigos(animacoesInimigos, partida, relogioAnimacao.getElapsedTime());
+        }
+
         janela.clear(FUNDO);
         if (tela == Tela::Menu) desenharMenu(janela, fonte, menu, fundo);
         else if (tela == Tela::Instrucoes) desenharInstrucoes(janela, fonte);
         else {
-            desenharPartida(janela, fonte, partida, sprites, relogioAnimacao.getElapsedTime(), animacao);
+            desenharPartida(janela, fonte, partida, sprites, relogioAnimacao.getElapsedTime(), animacao,
+                           animacoesInimigos);
             if (partida.obterEstado() == EstadoPartida::Vitoria) {
                 desenharAviso(janela, fonte, "VOCE VENCEU!",
                               "4 fases concluidas! Enter ou R para novo jogo.", VERDE);
