@@ -104,9 +104,10 @@ struct Sprites {
     sf::Texture blocoIndestrutivel; // grey-tile.png
     sf::Texture blocoDestrutivel;   // wall-tile.png
     std::array<sf::Texture, 3> bomba;
-    // Melhorias (o escudo ainda nao tem sprite e continua com o desenho antigo).
-    sf::Texture itemFogo;  // AumentoAlcance
-    sf::Texture itemBomba; // BombaExtra
+    // Melhorias.
+    sf::Texture itemFogo;   // AumentoAlcance
+    sf::Texture itemBomba;  // BombaExtra
+    sf::Texture itemEscudo; // Escudo
     // Partes da explosao: cada sprite ocupa uma posicao especifica no "+" do fogo.
     sf::Texture explosaoCentro;
     sf::Texture explosaoHorizontal;
@@ -122,6 +123,7 @@ struct Sprites {
     bool temBomba = false;
     bool temItemFogo = false;
     bool temItemBomba = false;
+    bool temItemEscudo = false;
     // Jogador: [orientacao][quadro], com quadro 0 = parado (-0), 1 = "-l", 2 = "-r".
     std::array<std::array<sf::Texture, 3>, 4> jogador;
     sf::Texture jogadorMorto; // white-dead-0.png
@@ -271,6 +273,7 @@ Sprites carregarSprites(const std::string& pasta) {
     // O arquivo pode se chamar item-bomb.png ou item-bomba.png; aceita os dois.
     s.temItemBomba = carregarTextura(s.itemBomba, pasta + "/item-bomb.png")
         || carregarTextura(s.itemBomba, pasta + "/item-bomba.png");
+    s.temItemEscudo = carregarTextura(s.itemEscudo, pasta + "/item-shield.png");
 
     // Carrega todas as partes (sem curto-circuito) para avisar de cada arquivo faltando.
     const bool partes[] = {
@@ -473,8 +476,10 @@ void desenharPartida(sf::RenderWindow& janela, const sf::Font& fonte, const Part
                     sprite(janela, sprites.itemFogo, pos, lado);
                 } else if (tipoMelhoria == bomberman::TipoMelhoria::BombaExtra && sprites.temItemBomba) {
                     sprite(janela, sprites.itemBomba, pos, lado);
+                } else if (tipoMelhoria == bomberman::TipoMelhoria::Escudo && sprites.temItemEscudo) {
+                    sprite(janela, sprites.itemEscudo, pos, lado);
                 } else {
-                    // Escudo (sem sprite ainda) ou sprite ausente: desenho antigo.
+                    // Sprite do item ausente: desenho antigo (quadrado colorido com a letra).
                     std::string letra = "E";
                     sf::Color cor{80, 195, 255};
                     if (tipoMelhoria == bomberman::TipoMelhoria::AumentoAlcance) {
