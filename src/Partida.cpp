@@ -266,8 +266,10 @@ void Partida::atualizar(sf::Time deltaTempo) {
         }
         processarExplosoes();
         if (fase_->jogador.ativo()) {
+            // Os inimigos recebem a posicao do heroi para poderem se aproximar dele.
+            const Posicao alvo = fase_->jogador.obterPosicao();
             for (auto& inimigo : fase_->inimigos) {
-                inimigo.atualizar(passo, fase_->mapa);
+                inimigo.atualizar(passo, fase_->mapa, alvo);
             }
             // Inimigos que entram no fogo sao eliminados antes de causar contato.
             processarExplosoes();
